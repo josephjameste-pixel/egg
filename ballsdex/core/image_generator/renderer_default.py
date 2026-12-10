@@ -19,6 +19,8 @@ CARD_SIZE = (1428, 2000)
 COLLECTION_CARD_CORNERS = ((34, 261), (1393, 992))
 BALL_HEALTH = (237, 115, 101, 255)
 artwork_size = [b - a for a, b in zip(*COLLECTION_CARD_CORNERS)]
+GROUP_ICON_SIZE = 100
+GROUP_ICON_MARGIN = 30
 
 # ===== TIP =====
 #
@@ -90,8 +92,27 @@ def draw_card_default(ball_instance: "BallInstance") -> tuple[Image.Image, dict[
     artwork = open_image(collection_card)
     image.paste(ImageOps.fit(artwork, artwork_size), COLLECTION_CARD_CORNERS[0])  # pyright: ignore[reportArgumentType]
     artwork.close()
+    draw_group_icons(ball_instance, image)
 
     return put_card_info(ball_instance, image, cache_key)
+
+
+def draw_group_icons(ball_instance: "BallInstance", image: Image.Image):
+    """
+    Paste the icons of the ball's groups along the bottom edge of the artwork, right to left by
+    descending group priority. Groups without an icon are skipped.
+    """
+    right, bottom = COLLECTION_CARD_CORNERS[1]
+    upper_left_y = bottom - GROUP_ICON_SIZE // 2
+    groups_with_icon = (group for group in ball_instance.countryball.cached_groups if group.icon)
+
+    for i, group in enumerate(groups_with_icon):
+        icon = open_image(group.icon)
+        group_icon = ImageOps.fit(icon, (GROUP_ICON_SIZE, GROUP_ICON_SIZE))
+        icon.close()
+
+        upper_left_x = right - (GROUP_ICON_MARGIN // 2 + (i + 1) * GROUP_ICON_SIZE + i * GROUP_ICON_MARGIN)
+        image.paste(group_icon, (upper_left_x, upper_left_y), mask=group_icon)
 
 
 def put_card_info(
