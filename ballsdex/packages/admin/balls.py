@@ -15,7 +15,7 @@ from django.urls import reverse
 from ballsdex.core.bot import BallsDexBot
 from ballsdex.core.utils import checks
 from ballsdex.core.utils.buttons import ConfirmChoiceView
-from bd_models.models import Ball, BallInstance, Player, Special, Trade, TradeObject
+from bd_models.models import Ball, BallGroup, BallInstance, Player, Special, Trade, TradeObject, groups
 from settings.models import settings
 from settings.utils import format_currency
 
@@ -36,6 +36,7 @@ async def _spawn_bomb(
     channel: discord.TextChannel,
     n: int,
     special: Special | None = None,
+    group: BallGroup | None = None,
     atk_bonus: int | None = None,
     hp_bonus: int | None = None,
 ):
@@ -59,7 +60,7 @@ async def _spawn_bomb(
     try:
         for i in range(n):
             if not countryball:
-                ball = await countryball_cls.get_random(ctx.bot)
+                ball = await countryball_cls.get_random(ctx.bot, group)
             else:
                 ball = countryball_cls(ctx.bot, countryball)
             ball.special = special
@@ -110,7 +111,20 @@ async def spawn(ctx: commands.Context[BallsDexBot], *, flags: SpawnFlags):
         )
         return
 
+    if flags.group is not None:
+        if flags.countryball is not None:
+            await ctx.send("You cannot specify both a countryball and a group.", ephemeral=True)
+            return
+        cached_group = groups.get(flags.group.pk)
+        if not cached_group or not any(x.enabled for x in cached_group.balls):
+            await ctx.send(
+                f"The group {flags.group.name} has no enabled {settings.plural_collectible_name}.", ephemeral=True
+            )
+            return
+
     special_attrs = []
+    if flags.group is not None:
+        special_attrs.append(f"group={flags.group.name}")
     if flags.special is not None:
         special_attrs.append(f"special={flags.special.name}")
     if flags.atk_bonus is not None:
@@ -125,6 +139,7 @@ async def spawn(ctx: commands.Context[BallsDexBot], *, flags: SpawnFlags):
             flags.channel or ctx.channel,  # type: ignore
             flags.n,
             flags.special,
+            flags.group,
             flags.atk_bonus,
             flags.hp_bonus,
         )
@@ -138,7 +153,7 @@ async def spawn(ctx: commands.Context[BallsDexBot], *, flags: SpawnFlags):
 
     await ctx.defer(ephemeral=True)
     if not flags.countryball:
-        ball = await cog.countryball_cls.get_random(ctx.bot)
+        ball = await cog.countryball_cls.get_random(ctx.bot, flags.group)
     else:
         ball = cog.countryball_cls(ctx.bot, flags.countryball)
     ball.special = flags.special
@@ -294,9 +309,11 @@ async def balls_delete(ctx: commands.Context[BallsDexBot], countryball_id: str, 
         await ctx.send(f"{settings.collectible_name.title()} {countryball_id} soft deleted.", ephemeral=True)
         log.info(f"{ctx.author} soft deleted {ball}({ball.pk}).", extra={"webhook": True})
     else:
+        ball_name = str(ball)
+        ball_id = ball.pk
         await ball.adelete()
         await ctx.send(f"{settings.collectible_name.title()} {countryball_id} hard deleted.", ephemeral=True)
-        log.info(f"{ctx.author} hard deleted {ball}({ball.pk}).", extra={"webhook": True})
+        log.info(f"{ctx.author} hard deleted {ball_name}({ball_id}).", extra={"webhook": True})
 
 
 @balls.command(name="transfer")
@@ -382,7 +399,7 @@ async def balls_transferinv(
     if currency:
         text = (
             f"Are you sure you want to transfer {balls_count} {settings.plural_collectible_name} and "
-            f"{format_currency(source_player.money)} from {source} to {dest}?"
+            f"{format_currency(source_player.money, bot=ctx.bot)} from {source} to {dest}?"
         )
     else:
         text = (
@@ -418,7 +435,7 @@ async def balls_transferinv(
 
     if currency:
         text = (
-            f"{updated} {settings.plural_collectible_name} and {format_currency(transferred_money)} "
+            f"{updated} {settings.plural_collectible_name} and {format_currency(transferred_money, bot=ctx.bot)} "
             f"transferred from {source} to {dest}."
         )
     else:
@@ -426,7 +443,7 @@ async def balls_transferinv(
     await ctx.send(text, ephemeral=True)
     log.info(
         f"{ctx.author} transferred inventory of {source} ({source.id}, {updated} {settings.plural_collectible_name}, "
-        f"{format_currency(transferred_money if currency else 0)}) to {dest} ({dest.id}).",
+        f"{format_currency(transferred_money if currency else 0, bot=ctx.bot)}) to {dest} ({dest.id}).",
         extra={"webhook": True},
     )
 

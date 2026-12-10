@@ -30,6 +30,7 @@ from ballsdex.core import tracing
 from ballsdex.core.commands import Core
 from ballsdex.core.dev import Dev
 from ballsdex.core.help import HelpCommand
+from ballsdex.core.hooks import HookRegistry
 from ballsdex.core.metrics import PrometheusServer
 from ballsdex.core.utils.checks import check_perms
 from bd_models.models import (
@@ -40,12 +41,13 @@ from bd_models.models import (
     Economy,
     Regime,
     Special,
+    Variant,
     balls,
-    balls_groups,
     economies,
     groups,
     regimes,
     specials,
+    variants,
 )
 from settings.models import settings
 
@@ -257,6 +259,7 @@ class BallsDexBot(commands.AutoShardedBot):
         self.command_log: set[int] = set()
         self.locked_balls = TTLCache(maxsize=99999, ttl=60 * 30)
         self.impersonations: dict[int, discord.Member] = {}
+        self.hooks = HookRegistry()
 
         if tracing.enabled():
             log.info("OpenTelemetry tracing is enabled.")
@@ -325,14 +328,12 @@ class BallsDexBot(commands.AutoShardedBot):
         async for group in BallGroup.objects.all():
             group._ball_ids = frozenset(group_ball_ids[group.pk])
             groups[group.pk] = group
-
-        balls_groups.clear()
-        async for ball in Ball.objects.prefetch_related("groups"):
-            ball_groups = list(ball.groups.all())  # pyright: ignore[reportAttributeAccessIssue]
-            ball_groups.sort(key=lambda group: group.priority, reverse=True)
-            balls_groups[ball.pk] = ball_groups
-
         table.add_row("Groups", str(len(groups)))
+
+        variants.clear()
+        async for variant in Variant.objects.all():
+            variants[variant.pk] = variant
+        table.add_row("Variants", str(len(variants)))
 
         self.blacklist = set()
         async for blacklisted_id in BlacklistedID.objects.all().only("discord_id"):
@@ -389,9 +390,23 @@ class BallsDexBot(commands.AutoShardedBot):
         # hook that will check before loading a cog that Django permission checks are valid
         await check_perms()
         await super().add_cog(cog, override=override, guild=guild, guilds=guilds)
+        self.hooks.add_cog(cog)
         if self.is_ready():
             await self.tree.load_command_mentions(cog=cog)
         # otherwise, bot is still starting, that will be done with the sync
+
+    async def remove_cog(
+        self,
+        name: str,
+        /,
+        *,
+        guild: discord.abc.Snowflake | None = MISSING,
+        guilds: Sequence[discord.abc.Snowflake] = MISSING,
+    ) -> commands.Cog | None:
+        cog = await super().remove_cog(name, guild=guild, guilds=guilds)
+        if cog is not None:
+            self.hooks.remove_cog(cog)
+        return cog
 
     async def on_ready(self):
         if self.cogs != {}:

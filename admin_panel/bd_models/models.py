@@ -12,6 +12,7 @@ import discord
 from discord.utils import format_dt
 from django.contrib import admin
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import F, Q
 from django.db.models.functions import Cast
@@ -45,7 +46,7 @@ regimes: dict[int, Regime] = {}
 economies: dict[int, Economy] = {}
 specials: dict[int, Special] = {}
 groups: dict[int, BallGroup] = {}
-balls_groups: dict[int, list[BallGroup]] = {}
+variants: dict[int, Variant] = {}
 
 
 class QuerySet[T: models.Model](models.QuerySet[T]):
@@ -85,6 +86,9 @@ class GuildConfig(models.Model):
     )
     manual_drop_enabled = models.BooleanField(
         help_text="Whether players are allowed to use the drop command in this server", default=True
+    )
+    tips_enabled = models.BooleanField(
+        help_text="Whether tips are displayed below spawn messages in this server", default=True
     )
     admin_command_synced = models.BooleanField(
         help_text="True if slash admin commands are present in this server", default=False, editable=False
@@ -161,17 +165,23 @@ class Player(models.Model):
         return self.mention_policy == MentionPolicy.ALLOW
 
     async def add_money(self, amount: int) -> int:
+        # incremented by the database, not from the in-memory value, so that concurrent
+        # updates cannot overwrite each other
         if amount <= 0:
             raise ValueError("Amount to add must be positive")
-        self.money += amount
-        await self.asave(update_fields=("money",))
+        await Player.objects.filter(pk=self.pk).aupdate(money=F("money") + amount)
+        await self.arefresh_from_db(fields=["money"])
         return self.money
 
     async def remove_money(self, amount: int) -> None:
-        if self.money < amount:
+        # the affordability check is part of the UPDATE, so two concurrent calls cannot both
+        # pass it and overdraw the account
+        if amount <= 0:
+            raise ValueError("Amount to remove must be positive")
+        updated = await Player.objects.filter(pk=self.pk, money__gte=amount).aupdate(money=F("money") - amount)
+        if not updated:
             raise ValueError("Not enough money")
-        self.money -= amount
-        await self.asave(update_fields=("money",))
+        await self.arefresh_from_db(fields=["money"])
 
     def can_afford(self, amount: int) -> bool:
         return self.money >= amount
@@ -266,6 +276,8 @@ class Special(models.Model):
     hidden = models.BooleanField(help_text="Hides the event from user commands", default=False)
     credits = models.CharField(max_length=64, help_text="Author of the special event artwork", null=True)
 
+    renderer = models.CharField(max_length=128, null=True, blank=True, help_text="Renderer to use")
+
     objects: Manager[Self] = Manager()
     enabled_objects = SpecialEnabledManager()
 
@@ -309,6 +321,8 @@ class Ball(models.Model):
     created_at = models.DateTimeField(blank=True, null=True, auto_now_add=True, editable=False)
     translations = models.TextField(blank=True, null=True)
 
+    renderer = models.CharField(max_length=128, null=True, blank=True, help_text="Renderer to use")
+
     objects: Manager[Self] = Manager()
     enabled_objects: EnabledManager[Self] = EnabledManager()
     tradeable_objects: TradeableManager[Self] = TradeableManager()
@@ -331,15 +345,13 @@ class Ball(models.Model):
     @property
     def cached_groups(self) -> list[BallGroup]:
         """
-        Returns a list of the groups this ball is a part of, sorted descending by group prio
+        The groups this ball belongs to, read from the cache and sorted by descending priority.
         """
-
-        # non cached is quite expensive but only runs on the panel so its fine
-        ball_groups = balls_groups.get(self.pk)
-        if ball_groups is None:
-            ball_groups = list(self.groups.all())  # pyright: ignore[reportAttributeAccessIssue]
-            ball_groups.sort(key=lambda group: group.priority, reverse=True)
-        return ball_groups
+        return sorted(
+            (group for group in groups.values() if self.pk in group._ball_ids),
+            key=lambda group: group.priority,
+            reverse=True,
+        )
 
     def __str__(self) -> str:
         return self.country
@@ -388,6 +400,24 @@ class BallGroup(models.Model):
         return [balls[i] for i in self._ball_ids if i in balls]
 
 
+class Variant(models.Model):
+    name = models.CharField(max_length=64)
+
+    base_ball = models.ForeignKey(Ball, on_delete=models.CASCADE)
+    base_ball_id: int
+
+    collection_card = models.ImageField(max_length=200, null=True, help_text="Image used when displaying balls")
+    credits = models.CharField(max_length=64, help_text="Author of the variant collection-card artwork", blank=True)
+
+    renderer = models.CharField(max_length=128, null=True, blank=True, help_text="Renderer to use")
+
+    class Meta:
+        db_table = "variant"
+
+    def __str__(self) -> str:
+        return self.name
+
+
 class BallInstance(models.Model):
     catch_date = models.DateTimeField(auto_now_add=True)
     health_bonus = models.IntegerField(default=0)
@@ -415,6 +445,9 @@ class BallInstance(models.Model):
     objects: BallInstanceManager[Self] = BallInstanceManager()
     tradeable_objects: TradeableManager[Self] = TradeableManager()
     all_objects: BaseBallInstanceManager[Self] = BaseBallInstanceManager()
+
+    variant = models.ForeignKey(Variant, null=True, blank=True, on_delete=models.SET_NULL)
+    variant_id: int | None
 
     class Meta:
         managed = True
@@ -449,6 +482,12 @@ class BallInstance(models.Model):
             text += self.specialcard.emoji or ""
         return f"{text}#{self.pk:0X} {self.countryball.country}"
 
+    def clean(self):
+        super().clean()
+        variant = self.cached_variant
+        if variant and self.ball_id and variant.base_ball_id != self.ball_id:
+            raise ValidationError({"variant": "This variant belongs to a different ball."})
+
     def __str__(self) -> str:
         return self.short_description()
 
@@ -472,12 +511,25 @@ class BallInstance(models.Model):
             return self.specialcard.background or self.countryball.collection_card
 
     @property
+    def collection_card(self) -> "ImageFieldFile":
+        if self.cached_variant and self.cached_variant.collection_card:
+            return self.cached_variant.collection_card
+
+        return self.countryball.collection_card
+
+    @property
     def countryball(self) -> Ball:
         return balls.get(self.ball_id, None) or self.ball
 
     @property
     def specialcard(self) -> Special | None:
         return specials.get(self.special_id, None) if self.special_id else None
+
+    @property
+    def cached_variant(self) -> Variant | None:
+        if self.variant_id is None:
+            return None
+        return variants.get(self.variant_id) or self.variant
 
     @admin.display(description="Countryball")
     def admin_description(self) -> SafeText:
